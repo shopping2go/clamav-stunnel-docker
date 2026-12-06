@@ -1,0 +1,13 @@
+pid = /tmp/stunnel.pid
+foreground = yes
+output = /tmp/stunnel.log
+
+sslVersionMin = TLSv1.2
+
+[clamav-tls]
+accept = 0.0.0.0:{{TLS_PORT}}
+connect = 127.0.0.1:{{CLAMD_PORT}}
+cert = {{CERT}}
+key = {{KEY}}
+CAfile = {{CA}}
+verify = 2

@@ -1,0 +1,27 @@
+services:
+  clamav-tls:
+    build:
+      context: .
+      args:
+        CLAMAV_IMAGE: ${CLAMAV_IMAGE:-clamav/clamav:stable}
+    image: clamav-tls:${CLAMAV_TAG:-stable}
+    restart: unless-stopped
+    environment:
+      CLAMD_TCP_PORT: ${CLAMD_TCP_PORT:-3310}
+      STUNNEL_TLS_PORT: ${STUNNEL_TLS_PORT:-3311}
+      FRESHCLAM_CHECKS: ${FRESHCLAM_CHECKS:-1}
+      CLAMD_STARTUP_TIMEOUT: ${CLAMD_STARTUP_TIMEOUT:-1800}
+    expose:
+      - "${STUNNEL_TLS_PORT:-3311}"
+    volumes:
+      - /opt/clamav-tls/data/db:/var/lib/clamav
+      - /opt/clamav-tls/config/clamav:/etc/clamav
+      - /opt/clamav-tls/certs:/opt/clamav-tls/certs:ro
+      - /opt/clamav-tls/logs:/var/log/clamav
+    networks:
+      - clamav-tls
+    stop_grace_period: 60s
+
+networks:
+  clamav-tls:
+    name: clamav-tls

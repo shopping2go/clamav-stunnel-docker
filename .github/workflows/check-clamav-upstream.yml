@@ -1,0 +1,68 @@
+name: Check ClamAV Stable Updates
+
+on:
+  schedule:
+    - cron: "11 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve stable digest
+        id: upstream
+        run: |
+          docker pull --quiet clamav/clamav:stable
+          repo_digest=$(docker inspect --format '{{index .RepoDigests 0}}' clamav/clamav:stable)
+          digest=${repo_digest##*@}
+          version=$(docker run --rm --entrypoint clamd clamav/clamav:stable --version |
+            tr '\r\n' ' ' | awk '{for (i=1;i<=NF;i++) if ($i=="ClamAV") {print $(i+1); exit}}')
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$'; then
+            echo "Invalid ClamAV version format: $version"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Compare recorded digest
+        id: compare
+        run: |
+          old=$(tr -d '[:space:]' < .clamav-stable-digest)
+          echo "changed=$([ "$old" = "${{ steps.upstream.outputs.digest }}" ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
+
+      - name: Update digest record
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          UPSTREAM_DIGEST: ${{ steps.upstream.outputs.digest }}
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+        run: |
+          printf '%s\n' "$UPSTREAM_DIGEST" > .clamav-stable-digest
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          branch="auto/clamav-stable-$UPSTREAM_VERSION"
+          git switch -C "$branch"
+          git add .clamav-stable-digest
+          git commit -m "chore: update ClamAV stable digest to $UPSTREAM_VERSION"
+          git push --force-with-lease origin "$branch"
+
+      - name: Open pull request
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+        run: |
+          branch="auto/clamav-stable-$UPSTREAM_VERSION"
+          if ! gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr create \
+              --title "Update ClamAV stable to $UPSTREAM_VERSION" \
+              --body "Automated stable digest update for ClamAV $UPSTREAM_VERSION." \
+              --head "$branch" \
+              --base "${{ github.event.repository.default_branch }}"
+          fi

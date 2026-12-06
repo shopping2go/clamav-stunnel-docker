@@ -1,0 +1,247 @@
+name: Build and Publish Docker Image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * *"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate release tags
+        id: version
+        run: |
+          echo "date_tag=$(date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
+          docker pull --quiet clamav/clamav:stable
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' clamav/clamav:stable)
+          sha=${digest##*@}
+          echo "clamav_digest=$sha" >> "$GITHUB_OUTPUT"
+          recorded=$(tr -d '[:space:]' < .clamav-stable-digest)
+          if printf '%s' "$recorded" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "clamav_image=clamav/clamav@$recorded" >> "$GITHUB_OUTPUT"
+          else
+            echo "clamav_image=clamav/clamav@$sha" >> "$GITHUB_OUTPUT"
+          fi
+          version=$(docker run --rm --entrypoint clamd clamav/clamav:stable --version |
+            tr '\r\n' ' ' | awk '{for (i=1;i<=NF;i++) if ($i=="ClamAV") {print $(i+1); exit}}')
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$'; then
+            echo "Invalid ClamAV version format: $version"
+            exit 1
+          fi
+          echo "clamav_version=$version" >> "$GITHUB_OUTPUT"
+          echo "clamav_tag=clamav-$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: clamav-tls-test:latest
+          build-args: |
+            CLAMAV_IMAGE=${{ steps.version.outputs.clamav_image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+
+      - name: Generate test certificates
+        run: |
+          mkdir -p certs config data logs
+          ./scripts/generate-test-certs.sh certs
+
+      - name: Reject missing certificates
+        run: |
+          set -e
+          if docker run --rm \
+            -e CLAMD_TCP_PORT=3310 \
+            -e STUNNEL_TLS_PORT=3311 \
+            clamav-tls-test:latest >/tmp/missing-cert.log 2>&1; then
+            echo "Container unexpectedly started without certificates"
+            exit 1
+          fi
+          grep -q 'mount server.crt, server.key and ca.crt' /tmp/missing-cert.log
+
+      - name: Run startup and security smoke tests
+        run: |
+          set -e
+          docker volume create clamav-tls-test-db
+          docker volume create clamav-tls-test-config
+
+          CID=$(docker run -d \
+            --name clamav-tls-test \
+            -e CLAMD_TCP_PORT=3310 \
+            -e STUNNEL_TLS_PORT=3311 \
+            -v clamav-tls-test-db:/var/lib/clamav \
+            -v clamav-tls-test-config:/etc/clamav \
+            -v "$PWD/certs:/opt/clamav-tls/certs:ro" \
+            clamav-tls-test:latest)
+
+          healthy=false
+          for i in $(seq 1 120); do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' "$CID" 2>/dev/null)" = "healthy" ]; then
+              healthy=true
+              break
+            fi
+            sleep 3
+          done
+          if [ "$healthy" != "true" ]; then
+            docker logs "$CID"
+            exit 1
+          fi
+
+          docker exec "$CID" grep -q '^TCPAddr 127\.0\.0\.1$' /etc/clamav/clamd.conf
+          docker exec "$CID" grep -q '^TCPSocket 3310$' /etc/clamav/clamd.conf
+
+          clamd_listener=$(docker exec "$CID" awk '$2 == "0100007F:0CE6"' /proc/net/tcp)
+          test -n "$clamd_listener"
+          docker exec "$CID" sh -c '! awk '\''$2 ~ /^(00000000|[0-9A-F]+):0CE6$/ && $2 != "0100007F:0CE6"'\'' /proc/net/tcp | grep -q .'
+
+          docker exec "$CID" sh -c "printf 'PING\n' | openssl s_client \
+            -quiet \
+            -connect 127.0.0.1:3311 \
+            -CAfile /opt/clamav-tls/certs/ca.crt \
+            -cert /opt/clamav-tls/certs/server.crt \
+            -key /opt/clamav-tls/certs/server.key \
+            -verify_return_error" 2>/tmp/s_client.err | grep -q PONG
+
+          if docker exec "$CID" sh -c "printf 'PING\n' | timeout 5 openssl s_client \
+            -tls1_1 \
+            -connect 127.0.0.1:3311 \
+            -CAfile /opt/clamav-tls/certs/ca.crt \
+            -cert /opt/clamav-tls/certs/server.crt \
+            -key /opt/clamav-tls/certs/server.key \
+            -verify_return_error" >/dev/null 2>&1; then
+            echo "TLS 1.1 unexpectedly accepted"
+            exit 1
+          fi
+
+          docker exec "$CID" sh -c 'touch /var/lib/clamav/.persistence-marker'
+          docker stop "$CID" && docker rm "$CID"
+
+          CID=$(docker run -d \
+            --name clamav-tls-test \
+            -e CLAMD_TCP_PORT=3310 \
+            -e STUNNEL_TLS_PORT=3311 \
+            -v clamav-tls-test-db:/var/lib/clamav \
+            -v clamav-tls-test-config:/etc/clamav \
+            -v "$PWD/certs:/opt/clamav-tls/certs:ro" \
+            clamav-tls-test:latest)
+          sleep 10
+          docker exec "$CID" test -f /var/lib/clamav/.persistence-marker
+
+          test -z "$(docker port "$CID" 3310/tcp 2>/dev/null || true)"
+          test -z "$(docker port "$CID" 3311/tcp 2>/dev/null || true)"
+
+          docker stop "$CID"
+          docker rm "$CID"
+          docker volume rm clamav-tls-test-db clamav-tls-test-config
+
+      - name: Test alternate TLS port mode
+        run: |
+          set -e
+          mkdir -p /tmp/clamav-tls-alt-cert
+          cp certs/ca.crt certs/server.crt certs/server.key /tmp/clamav-tls-alt-cert/
+
+          CID=$(docker run -d \
+            --name clamav-tls-alt-test \
+            -e CLAMD_TCP_PORT=3310 \
+            -e STUNNEL_TLS_PORT=3310 \
+            -v "$PWD/certs:/opt/clamav-tls/certs:ro" \
+            clamav-tls-test:latest)
+          healthy=false
+          for i in $(seq 1 120); do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' "$CID" 2>/dev/null)" = "healthy" ]; then
+              healthy=true
+              break
+            fi
+            sleep 3
+          done
+          if [ "$healthy" != "true" ]; then
+            docker logs "$CID"
+            exit 1
+          fi
+          docker exec "$CID" grep -q '^TCPAddr 127\.0\.0\.1$' /etc/clamav/clamd.conf
+          docker exec "$CID" grep -q '^TCPSocket 3311$' /etc/clamav/clamd.conf
+          docker stop "$CID"
+          docker rm "$CID"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push multi-platform image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/shopping2go/clamav-tls-docker:latest
+            ghcr.io/shopping2go/clamav-tls-docker:${{ github.sha }}
+            ghcr.io/shopping2go/clamav-tls-docker:${{ steps.version.outputs.clamav_tag }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/clamav-tls-docker:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/clamav-tls-docker:${{ github.sha }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/clamav-tls-docker:${{ steps.version.outputs.date_tag }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/clamav-tls-docker:${{ steps.version.outputs.clamav_tag }}
+          build-args: |
+            CLAMAV_IMAGE=${{ steps.version.outputs.clamav_image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+
+      - name: Update Docker Hub description
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          token=$(curl -fsS -H 'Content-Type: application/json' \
+            -d "{\"username\":\"$DOCKERHUB_USERNAME\",\"password\":\"$DOCKERHUB_TOKEN\"}" \
+            https://hub.docker.com/v2/users/login/ | jq -r .token)
+          if [ -n "$token" ] && [ "$token" != "null" ]; then
+            description=$(jq -Rs . < README.md)
+            curl -fsS -X PATCH \
+              -H "Authorization: JWT $token" \
+              -H "Content-Type: application/json" \
+              -d "{\"full_description\":$description}" \
+              "https://hub.docker.com/v2/repositories/$DOCKERHUB_USERNAME/clamav-tls-docker/"
+          fi
+
+      - name: Make GHCR package public
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method PATCH \
+            -H "Accept: application/vnd.github+json" \
+            "/orgs/shopping2go/packages/container/clamav-tls-docker" \
+            -f visibility='public' || true
