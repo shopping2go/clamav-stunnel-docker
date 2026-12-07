@@ -73,6 +73,11 @@ sudo chown 100:100 /opt/clamav-tls/certs/server.key
 sudo chmod 0640 /opt/clamav-tls/certs/server.key
 ```
 
+The private key must be readable by the container's `clamav` user (UID 100).
+The container does not run stunnel as root to bypass host file permissions; it
+checks key access and requires stunnel to start successfully before starting
+ClamAV.
+
 Never put private keys in the image or Git repository. Replace
 `server.crt`, `server.key`, and `ca.crt`, then recreate or restart the
 container.

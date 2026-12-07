@@ -21,6 +21,10 @@ openssl x509 -in "$cert" -noout -checkend 0 >/dev/null
 openssl x509 -in "$ca" -noout -checkend 0 >/dev/null
 openssl pkey -in "$key" -check -noout >/dev/null
 openssl verify -CAfile "$ca" "$cert" >/dev/null
+if ! su-exec clamav test -r "$key"; then
+    echo "ERROR: clamav user cannot read $key; set owner to UID 100 and mode to 0640" >&2
+    exit 1
+fi
 
 cert_fp=$(openssl x509 -in "$cert" -noout -pubkey | openssl pkey -pubin -outform pem | sha256sum | awk '{print $1}')
 key_fp=$(openssl pkey -in "$key" -pubout -outform pem | sha256sum | awk '{print $1}')
@@ -52,5 +56,12 @@ sed -e "s|{{TLS_PORT}}|$STUNNEL_TLS_PORT|g" \
 install -d -m 0755 -o clamav -g clamav /run/clamav
 echo "Starting stunnel TLS $STUNNEL_TLS_PORT -> loopback ClamD $CLAMD_TCP_PORT"
 su-exec clamav stunnel /tmp/stunnel.conf &
+stunnel_pid=$!
+sleep 1
+if ! kill -0 "$stunnel_pid" 2>/dev/null; then
+    wait "$stunnel_pid" || true
+    echo "ERROR: stunnel failed to start; refusing to run without the TLS proxy" >&2
+    exit 1
+fi
 
 exec /init-clamav "$@"
