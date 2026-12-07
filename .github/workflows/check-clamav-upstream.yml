@@ -20,13 +20,32 @@ jobs:
           ref: ${{ github.event.pull_request.head.ref || github.ref }}
           fetch-depth: 0
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Resolve stable digest
         id: upstream
         run: |
-          docker pull --quiet clamav/clamav:stable
-          repo_digest=$(docker inspect --format '{{index .RepoDigests 0}}' clamav/clamav:stable)
-          digest=${repo_digest##*@}
-          version=$(docker run --rm --entrypoint clamd clamav/clamav:stable --version |
+          set -euo pipefail
+          inspect=$(docker buildx imagetools inspect clamav/clamav:stable)
+          digest=$(printf '%s\n' "$inspect" | awk '$1 == "Digest:" {print $2; exit}')
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "Failed to resolve immutable multi-platform digest for clamav/clamav:stable"
+            exit 1
+          fi
+          manifest=$(docker buildx imagetools inspect --raw "clamav/clamav@$digest")
+          platforms=$(printf '%s' "$manifest" | jq -er '
+            [.manifests[]?.platform | select(.os == "linux" and (.architecture == "amd64" or .architecture == "arm64")) | "linux/\(.architecture)"]
+            | unique
+            | join(",")
+          ')
+          if ! printf '%s' "$platforms" | grep -q 'linux/amd64'; then
+            echo "ClamAV stable digest $digest does not contain linux/amd64, required by the CI runner"
+            exit 1
+          fi
+
+          docker pull --quiet "clamav/clamav@$digest"
+          version=$(docker run --rm --entrypoint clamd "clamav/clamav@$digest" --version |
             tr '\r\n' ' ' | awk '{for (i=1;i<=NF;i++) if ($i=="ClamAV") {split($(i+1), version, "/"); print version[1]; exit}}')
           if ! printf '%s' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$'; then
             echo "Invalid ClamAV version format: $version"
@@ -34,6 +53,7 @@ jobs:
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
 
       - name: Compare recorded digest
         id: compare

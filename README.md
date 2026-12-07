@@ -136,7 +136,10 @@ docker build --build-arg CLAMAV_IMAGE=clamav/clamav:1.5.1 -t clamav-tls:1.5.1 .
 
 The scheduled GitHub Actions update check compares the stable manifest digest.
 When it changes, it updates `.clamav-stable-digest` and opens a pull request.
-Merged changes trigger multi-platform release builds.
+Merged changes trigger a release build pinned to that manifest-list digest.
+Release platforms are derived from the official image's manifest list, so the
+published image only advertises architectures that the selected ClamAV base
+image actually provides.
 
 ## Registries
 

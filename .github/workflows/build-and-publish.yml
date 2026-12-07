@@ -25,21 +25,44 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Generate release tags
         id: version
         run: |
+          set -euo pipefail
           echo "date_tag=$(date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
-          docker pull --quiet clamav/clamav:stable
-          digest=$(docker inspect --format '{{index .RepoDigests 0}}' clamav/clamav:stable)
-          sha=${digest##*@}
-          echo "clamav_digest=$sha" >> "$GITHUB_OUTPUT"
+
+          inspect=$(docker buildx imagetools inspect clamav/clamav:stable)
+          digest=$(printf '%s\n' "$inspect" | awk '$1 == "Digest:" {print $2; exit}')
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "Failed to resolve immutable multi-platform digest for clamav/clamav:stable"
+            exit 1
+          fi
+
           recorded=$(tr -d '[:space:]' < .clamav-stable-digest)
           if printf '%s' "$recorded" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "clamav_image=clamav/clamav@$recorded" >> "$GITHUB_OUTPUT"
-          else
-            echo "clamav_image=clamav/clamav@$sha" >> "$GITHUB_OUTPUT"
+            digest=$recorded
           fi
-          version=$(docker run --rm --entrypoint clamd clamav/clamav:stable --version |
+
+          manifest=$(docker buildx imagetools inspect --raw "clamav/clamav@$digest")
+          platforms=$(printf '%s' "$manifest" | jq -er '
+            [.manifests[]?.platform | select(.os == "linux" and (.architecture == "amd64" or .architecture == "arm64")) | "linux/\(.architecture)"]
+            | unique
+            | join(",")
+          ')
+          if ! printf '%s' "$platforms" | grep -q 'linux/amd64'; then
+            echo "ClamAV stable digest $digest does not contain linux/amd64, required by the CI runner"
+            exit 1
+          fi
+
+          echo "clamav_digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "clamav_image=clamav/clamav@$digest" >> "$GITHUB_OUTPUT"
+          echo "clamav_platforms=$platforms" >> "$GITHUB_OUTPUT"
+
+          docker pull --quiet "clamav/clamav@$digest"
+          version=$(docker run --rm --entrypoint clamd "clamav/clamav@$digest" --version |
             tr '\r\n' ' ' | awk '{for (i=1;i<=NF;i++) if ($i=="ClamAV") {split($(i+1), version, "/"); print version[1]; exit}}')
           if ! printf '%s' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$'; then
             echo "Invalid ClamAV version format: $version"
@@ -47,9 +70,6 @@ jobs:
           fi
           echo "clamav_version=$version" >> "$GITHUB_OUTPUT"
           echo "clamav_tag=clamav-$version" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
 
       - name: Build local test image
         uses: docker/build-push-action@v6
@@ -225,7 +245,7 @@ jobs:
             CLAMAV_IMAGE=${{ steps.version.outputs.clamav_image }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ steps.version.outputs.clamav_platforms }}
 
       - name: Update Docker Hub description
         if: github.event_name != 'pull_request'
