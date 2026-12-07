@@ -40,7 +40,7 @@ jobs:
             echo "clamav_image=clamav/clamav@$sha" >> "$GITHUB_OUTPUT"
           fi
           version=$(docker run --rm --entrypoint clamd clamav/clamav:stable --version |
-            tr '\r\n' ' ' | awk '{for (i=1;i<=NF;i++) if ($i=="ClamAV") {print $(i+1); exit}}')
+            tr '\r\n' ' ' | awk '{for (i=1;i<=NF;i++) if ($i=="ClamAV") {split($(i+1), version, "/"); print version[1]; exit}}')
           if ! printf '%s' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$'; then
             echo "Invalid ClamAV version format: $version"
             exit 1
